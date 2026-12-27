@@ -24,6 +24,7 @@ const POLLS: u32 = 8;
 const REVIEW_REQUESTS: u32 = 160;
 const REVIEW_TIME: Duration = Duration::from_secs(40 * 60);
 const RATE_LIMITED_WAIT: Duration = Duration::from_secs(60);
+const OLD_SCAN_SECS: u64 = 6 * 3600;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct File {
@@ -36,6 +37,7 @@ pub trait Scanner {
     fn lookup(&mut self, sha256: &str) -> Result<Lookup, String>;
     fn download(&mut self, url: &str) -> Result<Vec<u8>, String>;
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<(), String>;
+    fn scan_again(&mut self, sha256: &str) -> Result<(), String>;
     fn wait(&mut self);
     fn spent(&self) -> bool {
         false
@@ -91,14 +93,18 @@ fn upload(file: &File, bytes: Option<Vec<u8>>, vt: &mut dyn Scanner) -> Verdict 
     }
 }
 
-fn scan_files(files: &[File], vt: &mut dyn Scanner) -> Vec<Scanned> {
+fn scan_files(files: &[File], vt: &mut dyn Scanner, recheck_at: Option<u64>) -> Vec<Scanned> {
     let mut scans: Vec<Scanned> = files.iter().map(|f| look_up_or_upload(f, vt)).collect();
+    let before: Vec<Option<u64>> = scans
+        .iter_mut()
+        .map(|(_, verdict)| recheck_at.and_then(|now| scan_old_flag_again(verdict, vt, now)))
+        .collect();
     for _ in 0..POLLS {
         if vt.spent() || !scans.iter().any(|(_, v)| *v == Verdict::Pending) {
             break;
         }
         vt.wait();
-        for (sha, verdict) in &mut scans {
+        for ((sha, verdict), before) in scans.iter_mut().zip(&before) {
             let Some(sha) = sha.as_deref().filter(|_| *verdict == Verdict::Pending) else {
                 continue;
             };
@@ -106,13 +112,25 @@ fn scan_files(files: &[File], vt: &mut dyn Scanner) -> Vec<Scanned> {
                 break;
             }
             match vt.lookup(sha) {
-                Ok(Lookup::Done(scan)) => *verdict = Verdict::Done(scan),
-                Ok(Lookup::Pending | Lookup::Unknown) => {}
+                Ok(Lookup::Done(scan)) if before.is_none() || scan.scanned_at > *before => {
+                    *verdict = Verdict::Done(scan);
+                }
+                Ok(_) => {}
                 Err(e) => *verdict = failed(e, vt),
             }
         }
     }
     scans
+}
+
+fn scan_old_flag_again(verdict: &mut Verdict, vt: &mut dyn Scanner, now: u64) -> Option<u64> {
+    let Verdict::Done(scan) = &*verdict else { return None };
+    let scanned_at = scan.scanned_at.filter(|at| at + OLD_SCAN_SECS <= now)?;
+    if scan.clean() || vt.spent() || vt.scan_again(&scan.sha256).is_err() {
+        return None;
+    }
+    *verdict = Verdict::Pending;
+    Some(scanned_at)
 }
 
 fn failed(why: String, vt: &dyn Scanner) -> Verdict {
@@ -793,15 +811,15 @@ pub fn scan_all(
     vt: Option<&mut dyn Scanner>,
     list: &[Flagged],
     now: u64,
-    number: Option<u64>,
+    pr: PullRequest,
 ) -> Vec<AppReview> {
     let files: Vec<File> = prepared.iter().flat_map(Prepared::to_scan).cloned().collect();
-    let mut scanned = vt.map(|vt| scan_files(&files, vt).into_iter());
+    let mut scanned = vt.map(|vt| scan_files(&files, vt, pr.recheck.then_some(now)).into_iter());
     prepared
         .into_iter()
         .map(|p| {
             let its_own = scanned.as_mut().map(|s| s.by_ref().take(p.to_scan().len()).collect());
-            p.finish(its_own, list, now, number)
+            p.finish(its_own, list, now, pr.number)
         })
         .collect()
 }
@@ -1033,6 +1051,9 @@ impl Scanner for VirusTotal {
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.ask(|key| virustotal::upload(key, name, bytes))
     }
+    fn scan_again(&mut self, sha256: &str) -> Result<(), String> {
+        self.ask(|key| virustotal::scan_again(key, sha256))
+    }
     fn wait(&mut self) {
         std::thread::sleep(WAIT);
     }
@@ -1058,6 +1079,7 @@ pub(super) mod tests {
         lookups: u32,
         uploads: u32,
         downloads: u32,
+        new_scans: u32,
         budget: Option<u32>,
     }
 
@@ -1078,10 +1100,41 @@ pub(super) mod tests {
             self.uploads += 1;
             Ok(())
         }
+        fn scan_again(&mut self, _sha256: &str) -> Result<(), String> {
+            self.new_scans += 1;
+            Ok(())
+        }
         fn wait(&mut self) {}
         fn spent(&self) -> bool {
             self.budget.is_some_and(|b| self.lookups + self.uploads >= b)
         }
+    }
+
+    #[test]
+    fn a_recheck_has_an_old_flag_scanned_again() {
+        const NOW: u64 = 1_797_681_600;
+        let hours_ago = |hours: u64, defender: bool| Scan {
+            scanned_at: Some(NOW - hours * 3600),
+            ..scan(defender)
+        };
+        let check = |answers: &[&Scan], recheck_at: Option<u64>| {
+            let mut vt = FakeVt {
+                answers: answers.iter().map(|s| Lookup::Done((*s).clone())).collect(),
+                ..FakeVt::default()
+            };
+            let (_, verdict) = scan_files(&[file(Some(SHA))], &mut vt, recheck_at).remove(0);
+            (verdict, vt.new_scans)
+        };
+        let (old, new) = (hours_ago(48, true), hours_ago(0, false));
+
+        assert_eq!(check(&[&old, &old, &new], Some(NOW)), (Verdict::Done(new.clone()), 1));
+        assert_eq!(check(&[&old, &old], Some(NOW)), (Verdict::Pending, 1));
+        assert_eq!(check(&[&old], None), (Verdict::Done(old.clone()), 0));
+
+        let recent = hours_ago(2, true);
+        assert_eq!(check(&[&recent], Some(NOW)), (Verdict::Done(recent.clone()), 0));
+        let clean = hours_ago(48, false);
+        assert_eq!(check(&[&clean], Some(NOW)), (Verdict::Done(clean.clone()), 0));
     }
 
     fn named(engines: &[&str]) -> Detections {
@@ -1102,6 +1155,7 @@ pub(super) mod tests {
             } else {
                 Detections::new()
             },
+            scanned_at: None,
         }
     }
 
@@ -1130,7 +1184,7 @@ pub(super) mod tests {
             answers: vec![Lookup::Unknown, Lookup::Pending, Lookup::Done(scan(true))],
             ..FakeVt::default()
         };
-        let scanned = scan_files(&[file(Some(SHA))], &mut vt);
+        let scanned = scan_files(&[file(Some(SHA))], &mut vt, None);
         assert_eq!(scanned, [(Some(SHA.to_string()), Verdict::Done(scan(true)))]);
         assert_eq!((vt.lookups, vt.downloads, vt.uploads), (3, 1, 1));
     }
@@ -1151,7 +1205,7 @@ pub(super) mod tests {
                 ..FakeVt::default()
             };
             let files = [file(Some(SHA))];
-            let s = virustotal_check(&files, Some(scan_files(&files, &mut vt)), 0);
+            let s = virustotal_check(&files, Some(scan_files(&files, &mut vt, None)), 0);
             (s.check, s.table)
         };
         let (alone, _) = run(flagged(true, &["Microsoft Defender"]));
@@ -1197,6 +1251,7 @@ pub(super) mod tests {
                     flagged: by.len() as u32,
                     defender,
                     flagged_by: named(by),
+                    scanned_at: None,
                     ..scan(false)
                 },
             )],
@@ -1307,7 +1362,7 @@ pub(super) mod tests {
             budget: Some(1),
             ..FakeVt::default()
         };
-        let c = virustotal_check(&files, Some(scan_files(&files, &mut vt)), NOW).check;
+        let c = virustotal_check(&files, Some(scan_files(&files, &mut vt, None)), NOW).check;
         assert_eq!(c.outcome, Outcome::Wait);
         assert!(
             c.detail.starts_with("Not scanned yet: 1 of its 2 files."),
@@ -1395,7 +1450,7 @@ pub(super) mod tests {
             answers: vec![Lookup::Unknown],
             ..FakeVt::default()
         };
-        let (sha, v) = scan_files(&[file(None)], &mut vt).remove(0);
+        let (sha, v) = scan_files(&[file(None)], &mut vt, None).remove(0);
         assert_eq!(v, Verdict::Pending);
         assert_eq!(sha.unwrap().len(), 64);
         assert_eq!((vt.lookups, vt.downloads, vt.uploads), (1 + POLLS, 1, 1));
@@ -1432,6 +1487,10 @@ pub(super) mod tests {
             self.uploaded.push(name.into());
             Ok(())
         }
+        fn scan_again(&mut self, sha256: &str) -> Result<(), String> {
+            self.requests.push(format!("scan {sha256} again"));
+            Ok(())
+        }
         fn wait(&mut self) {
             self.waits += 1;
         }
@@ -1455,7 +1514,7 @@ pub(super) mod tests {
             ready_after: 1,
             ..Analyses::default()
         };
-        let scanned = scan_files(&files, &mut vt);
+        let scanned = scan_files(&files, &mut vt, None);
         assert!(scanned.iter().all(|(_, v)| matches!(v, Verdict::Done(_))));
         assert_eq!(
             vt.requests,
@@ -1474,7 +1533,7 @@ pub(super) mod tests {
             budget: Some(5),
             ..Analyses::default()
         };
-        let verdicts: Vec<Verdict> = scan_files(&files, &mut vt).into_iter().map(|(_, v)| v).collect();
+        let verdicts: Vec<Verdict> = scan_files(&files, &mut vt, None).into_iter().map(|(_, v)| v).collect();
         assert!(matches!(verdicts[..], [Verdict::Done(_), Verdict::Pending]));
         assert_eq!(vt.requests.len(), 5);
     }
@@ -1507,7 +1566,7 @@ pub(super) mod tests {
             ]
         };
         let mut vt = Analyses::default();
-        let done = scan_all(apps(), Some(&mut vt), &[], NOW, None);
+        let done = scan_all(apps(), Some(&mut vt), &[], NOW, PullRequest::default());
         let outcomes: Vec<(&str, Outcome)> = done.iter().map(|a| (a.id.as_str(), a.checks[0].outcome)).collect();
         assert_eq!(
             outcomes,
@@ -1522,7 +1581,7 @@ pub(super) mod tests {
         assert!(done[3].checks[0].detail.contains("flags `flagged`"));
         assert!(!vt.uploaded.contains(&"c".to_string()));
 
-        let without_key = scan_all(apps(), None, &[], NOW, None);
+        let without_key = scan_all(apps(), None, &[], NOW, PullRequest::default());
         assert_eq!(without_key[0].checks[0].outcome, Outcome::Human);
         assert!(without_key[0].checks[0].detail.contains("VIRUSTOTAL_API_KEY"));
     }

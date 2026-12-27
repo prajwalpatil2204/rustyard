@@ -334,6 +334,9 @@ mod tests {
         fn upload(&mut self, _: &str, _: &[u8]) -> Result<(), String> {
             Ok(())
         }
+        fn scan_again(&mut self, sha: &str) -> Result<(), String> {
+            panic!("scanned {sha} again")
+        }
         fn wait(&mut self) {}
     }
 
@@ -354,6 +357,7 @@ mod tests {
             engines: 60,
             defender: false,
             flagged_by: BTreeMap::new(),
+            scanned_at: None,
         })
     }
 
@@ -380,6 +384,7 @@ mod tests {
             engines: 60,
             defender,
             flagged_by: BTreeMap::new(),
+            scanned_at: None,
         })
     }
 
@@ -420,6 +425,9 @@ mod tests {
             }
             fn upload(&mut self, name: &str, _: &[u8]) -> Result<(), String> {
                 panic!("uploaded {name}")
+            }
+            fn scan_again(&mut self, sha: &str) -> Result<(), String> {
+                panic!("scanned {sha} again")
             }
             fn wait(&mut self) {}
         }
