@@ -4,6 +4,7 @@ category = "productivity"
 icon = "https://raw.githubusercontent.com/prajwalpatil2204/TokenPulse/HEAD/crates/aim-app/icons/icon-source-512.png"
 gui = true
 keywords = ["quota", "tokens", "rate limits", "taskbar", "tray", "overlay", "cursor", "copilot"]
+good_to_know = ["starts-with-computer"]
 
 [install.windows]
 type = "exe"
