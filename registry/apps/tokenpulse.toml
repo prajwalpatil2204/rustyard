@@ -1,0 +1,11 @@
+name = "TokenPulse"
+repository = "https://github.com/prajwalpatil2204/TokenPulse"
+category = "productivity"
+icon = "https://raw.githubusercontent.com/prajwalpatil2204/TokenPulse/HEAD/crates/aim-app/icons/icon-source-512.png"
+gui = true
+keywords = ["quota", "tokens", "rate limits", "taskbar", "tray", "overlay", "cursor", "copilot"]
+
+[install.windows]
+type = "exe"
+asset_pattern = "TokenPulse_*_x64-setup.exe"
+arches = ["x86_64"]
