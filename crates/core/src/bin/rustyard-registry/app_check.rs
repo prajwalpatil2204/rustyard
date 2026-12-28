@@ -39,7 +39,7 @@ pub(super) fn review_files(dir: &Path, out: &Path, files: &[&str]) -> Result<(),
         .collect();
     let mut vt = review::VirusTotal::for_a_review();
     let vt = vt.as_mut().map(|v| v as &mut dyn review::Scanner);
-    let mut apps = review::scan_all(prepared, vt, &flagged, now, pr.number);
+    let mut apps = review::scan_all(prepared, vt, &flagged, now, pr);
     review::ask_to_split(&mut apps);
     for a in &apps {
         for c in &a.checks {

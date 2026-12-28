@@ -1,5 +1,12 @@
 # Agent instructions
 
+## Desktop screenshots
+
+Run `cargo xtask gui-preview --list --json` from the workspace root to find screens and app IDs.
+For example, `cargo xtask gui-preview --screen settings --locale ja --json` renders the iced
+view without opening a window. Read `png` for the image and `metadata` for visible text, bounds
+and action points. See [desktop previews](docs/DEVELOPMENT.md#desktop-previews) for steps and setup.
+
 ## Rewriting code in Rust
 
 Every rewrite, port or migration of code into Rust in this repository uses

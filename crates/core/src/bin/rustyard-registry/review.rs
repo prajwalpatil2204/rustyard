@@ -1,12 +1,13 @@
 use super::audit::{AppReview, Check, FileRef, Outcome, Target, plain};
 use super::flagged::{self, Detections, Flagged, Submission};
 use super::package_names::{self, PackageData, Upstream};
+use super::reconcile::installable;
 use super::release_files::{linux_file, offered_files};
 use super::resolve::enrich;
 use super::source_commit;
 use rustyard_core::github;
 use rustyard_core::languages::Languages;
-use rustyard_core::manifest::{Manifest, Source};
+use rustyard_core::manifest::{Kind, Manifest, Source};
 use rustyard_core::net;
 use rustyard_core::policy::{ESTABLISHED_DAYS, Policy, rfc3339};
 use rustyard_core::registry::{self, App};
@@ -24,6 +25,7 @@ const POLLS: u32 = 8;
 const REVIEW_REQUESTS: u32 = 160;
 const REVIEW_TIME: Duration = Duration::from_secs(40 * 60);
 const RATE_LIMITED_WAIT: Duration = Duration::from_secs(60);
+const OLD_SCAN_SECS: u64 = 6 * 3600;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct File {
@@ -36,6 +38,7 @@ pub trait Scanner {
     fn lookup(&mut self, sha256: &str) -> Result<Lookup, String>;
     fn download(&mut self, url: &str) -> Result<Vec<u8>, String>;
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<(), String>;
+    fn scan_again(&mut self, sha256: &str) -> Result<(), String>;
     fn wait(&mut self);
     fn spent(&self) -> bool {
         false
@@ -91,14 +94,18 @@ fn upload(file: &File, bytes: Option<Vec<u8>>, vt: &mut dyn Scanner) -> Verdict 
     }
 }
 
-fn scan_files(files: &[File], vt: &mut dyn Scanner) -> Vec<Scanned> {
+fn scan_files(files: &[File], vt: &mut dyn Scanner, recheck_at: Option<u64>) -> Vec<Scanned> {
     let mut scans: Vec<Scanned> = files.iter().map(|f| look_up_or_upload(f, vt)).collect();
+    let before: Vec<Option<u64>> = scans
+        .iter_mut()
+        .map(|(_, verdict)| recheck_at.and_then(|now| scan_old_flag_again(verdict, vt, now)))
+        .collect();
     for _ in 0..POLLS {
         if vt.spent() || !scans.iter().any(|(_, v)| *v == Verdict::Pending) {
             break;
         }
         vt.wait();
-        for (sha, verdict) in &mut scans {
+        for ((sha, verdict), before) in scans.iter_mut().zip(&before) {
             let Some(sha) = sha.as_deref().filter(|_| *verdict == Verdict::Pending) else {
                 continue;
             };
@@ -106,13 +113,25 @@ fn scan_files(files: &[File], vt: &mut dyn Scanner) -> Vec<Scanned> {
                 break;
             }
             match vt.lookup(sha) {
-                Ok(Lookup::Done(scan)) => *verdict = Verdict::Done(scan),
-                Ok(Lookup::Pending | Lookup::Unknown) => {}
+                Ok(Lookup::Done(scan)) if before.is_none() || scan.scanned_at > *before => {
+                    *verdict = Verdict::Done(scan);
+                }
+                Ok(_) => {}
                 Err(e) => *verdict = failed(e, vt),
             }
         }
     }
     scans
+}
+
+fn scan_old_flag_again(verdict: &mut Verdict, vt: &mut dyn Scanner, now: u64) -> Option<u64> {
+    let Verdict::Done(scan) = &*verdict else { return None };
+    let scanned_at = scan.scanned_at.filter(|at| at + OLD_SCAN_SECS <= now)?;
+    if scan.clean() || vt.spent() || vt.scan_again(&scan.sha256).is_err() {
+        return None;
+    }
+    *verdict = Verdict::Pending;
+    Some(scanned_at)
 }
 
 fn failed(why: String, vt: &dyn Scanner) -> Verdict {
@@ -147,10 +166,9 @@ pub fn reason(submitted: &Manifest, base: Option<&Manifest>, recheck: bool) -> O
     }
 }
 
-pub fn files(m: &Manifest, assets: &[rustyard_core::assets::Asset]) -> Vec<File> {
-    let mut out: Vec<File> = offered_files(m, assets)
-        .into_iter()
-        .map(|a| File {
+impl From<rustyard_core::assets::Asset> for File {
+    fn from(a: rustyard_core::assets::Asset) -> File {
+        File {
             sha256: a
                 .digest
                 .as_deref()
@@ -158,8 +176,80 @@ pub fn files(m: &Manifest, assets: &[rustyard_core::assets::Asset]) -> Vec<File>
                 .map(str::to_ascii_lowercase),
             name: a.name,
             url: a.url,
-        })
+        }
+    }
+}
+
+pub struct ToCheck {
+    pub files: Vec<File>,
+    pub fits: bool,
+}
+
+pub fn to_check(app: &App, release: Option<&github::Release>) -> ToCheck {
+    let offered = files(&app.manifest, &app.meta.assets);
+    if !offered.is_empty() || app.manifest.kind != Kind::Application || has_package(app) {
+        return ToCheck {
+            files: offered,
+            fits: true,
+        };
+    }
+    let in_release = release.map(|r| r.assets()).unwrap_or_default();
+    ToCheck {
+        files: in_release
+            .into_iter()
+            .filter(|a| installable(&a.name))
+            .map(File::from)
+            .collect(),
+        fits: false,
+    }
+}
+
+fn has_package(app: &App) -> bool {
+    let m = &app.manifest;
+    !m.packages.is_empty()
+        || app.meta.crate_name.is_some()
+        || m.install.values().any(|o| matches!(o.source(), Ok(Source::Package(_))))
+}
+
+fn nothing_fits(app: &App, files: &[File], warnings: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let quoted = |names: Vec<&str>| {
+        let more = names.len().saturating_sub(SHOWN);
+        let shown: Vec<String> = names.iter().take(SHOWN).map(|n| format!("`{}`", plain(n))).collect();
+        match more {
+            0 => shown.join(", "),
+            _ => format!("{} and {more} more", shown.join(", ")),
+        }
+    };
+    let release = app
+        .meta
+        .latest_version
+        .as_deref()
+        .map_or("The repository".to_string(), |v| format!("Release `{}`", plain(v)));
+    let mut text = match files {
+        [] => format!("{release} has no file Rustyard can install, and the entry names no package."),
+        _ => format!(
+            "{release} has no file that fits this entry, so there is nothing to install. It has {}.",
+            quoted(files.iter().map(|f| f.name.as_str()).collect())
+        ),
+    };
+    let patterns: Vec<&str> = app
+        .manifest
+        .install
+        .values()
+        .filter_map(|o| o.asset_pattern.as_deref())
         .collect();
+    if !patterns.is_empty() {
+        text.push_str(&format!(" The entry looks for {}.", quoted(patterns)));
+    }
+    for w in warnings {
+        text.push_str(&format!(" Also, {}.", plain(w)));
+    }
+    text
+}
+
+pub fn files(m: &Manifest, assets: &[rustyard_core::assets::Asset]) -> Vec<File> {
+    let mut out: Vec<File> = offered_files(m, assets).into_iter().map(File::from).collect();
     for o in m.install.values() {
         if let (Ok(Source::Url(_)), Some(url)) = (o.source(), &o.url)
             && !out.iter().any(|f| &f.url == url)
@@ -793,15 +883,15 @@ pub fn scan_all(
     vt: Option<&mut dyn Scanner>,
     list: &[Flagged],
     now: u64,
-    number: Option<u64>,
+    pr: PullRequest,
 ) -> Vec<AppReview> {
     let files: Vec<File> = prepared.iter().flat_map(Prepared::to_scan).cloned().collect();
-    let mut scanned = vt.map(|vt| scan_files(&files, vt).into_iter());
+    let mut scanned = vt.map(|vt| scan_files(&files, vt, pr.recheck.then_some(now)).into_iter());
     prepared
         .into_iter()
         .map(|p| {
             let its_own = scanned.as_mut().map(|s| s.by_ref().take(p.to_scan().len()).collect());
-            p.finish(its_own, list, now, number)
+            p.finish(its_own, list, now, pr.number)
         })
         .collect()
 }
@@ -817,12 +907,12 @@ pub fn prepare(
 ) -> Option<Prepared> {
     let Services { gh, packages } = services;
     let stem = submitted.file_stem()?.to_str()?;
-    let failed = |what: String| Prepared {
+    let failed = |check: Check| Prepared {
         review: AppReview {
             id: stem.to_string(),
             added: false,
             markdown: format!("### `{}`\n\n", plain(stem)),
-            checks: vec![Check::new(MANIFEST, Outcome::Fail, plain(&what))],
+            checks: vec![check],
             notes: String::new(),
             target: None,
             maker: None,
@@ -830,12 +920,13 @@ pub fn prepare(
         },
         unscanned: None,
     };
+    let unreadable = |what: String| failed(Check::new(MANIFEST, Outcome::Fail, plain(&what)));
     let manifest = match std::fs::read_to_string(submitted).map_err(|e| e.to_string()) {
         Ok(text) => match Manifest::parse(&text, stem) {
             Ok(m) => m,
-            Err(e) => return Some(failed(format!("The manifest does not parse: {e}"))),
+            Err(e) => return Some(unreadable(format!("The manifest does not parse: {e}"))),
         },
-        Err(e) => return Some(failed(e)),
+        Err(e) => return Some(unreadable(e)),
     };
     let base = std::fs::read_to_string(dir.join("apps").join(format!("{stem}.toml")))
         .ok()
@@ -846,8 +937,8 @@ pub fn prepare(
     let title = format!("### `{}`\n\n", plain(&manifest.name));
     let resolved = match enrich(manifest, languages, policy) {
         Ok(Some(r)) => r,
-        Ok(None) => return Some(failed("Every recent release is blocked.".into())),
-        Err(e) => return Some(failed(e)),
+        Ok(None) => return Some(unreadable("Every recent release is blocked.".into())),
+        Err(e) => return Some(unreadable(e)),
     };
     let app = &resolved.app;
     let mut md = title;
@@ -868,9 +959,12 @@ pub fn prepare(
             })
             .map(|c| c.to_ascii_lowercase())
     });
-    let files = with_hashes(files(&app.manifest, &app.meta.assets), &mut |url| {
-        virustotal::download(url).map_err(|e| e.to_string())
-    });
+    let ToCheck { files, fits } = to_check(app, resolved.release.as_ref());
+    let unfit = (!fits).then(|| Check::new(MANIFEST, Outcome::Fail, nothing_fits(app, &files, &resolved.warn)));
+    if let Some(check) = unfit.clone().filter(|_| files.is_empty()) {
+        return Some(failed(check));
+    }
+    let files = with_hashes(files, &mut |url| virustotal::download(url).map_err(|e| e.to_string()));
     let provenance = provenance(&files, owner, repo, tag, gh);
     let built = commit
         .as_deref()
@@ -911,8 +1005,7 @@ pub fn prepare(
     }
     md.push_str("```\n\n</details>\n\n");
 
-    let mut checks = vec![provenance];
-    checks.extend(built);
+    let mut checks: Vec<Check> = unfit.into_iter().chain([provenance]).chain(built).collect();
     if app.new_project() || young {
         checks.push(publisher(owner, repo, now, gh));
     }
@@ -1033,6 +1126,9 @@ impl Scanner for VirusTotal {
     fn upload(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
         self.ask(|key| virustotal::upload(key, name, bytes))
     }
+    fn scan_again(&mut self, sha256: &str) -> Result<(), String> {
+        self.ask(|key| virustotal::scan_again(key, sha256))
+    }
     fn wait(&mut self) {
         std::thread::sleep(WAIT);
     }
@@ -1058,6 +1154,7 @@ pub(super) mod tests {
         lookups: u32,
         uploads: u32,
         downloads: u32,
+        new_scans: u32,
         budget: Option<u32>,
     }
 
@@ -1078,10 +1175,41 @@ pub(super) mod tests {
             self.uploads += 1;
             Ok(())
         }
+        fn scan_again(&mut self, _sha256: &str) -> Result<(), String> {
+            self.new_scans += 1;
+            Ok(())
+        }
         fn wait(&mut self) {}
         fn spent(&self) -> bool {
             self.budget.is_some_and(|b| self.lookups + self.uploads >= b)
         }
+    }
+
+    #[test]
+    fn a_recheck_has_an_old_flag_scanned_again() {
+        const NOW: u64 = 1_797_681_600;
+        let hours_ago = |hours: u64, defender: bool| Scan {
+            scanned_at: Some(NOW - hours * 3600),
+            ..scan(defender)
+        };
+        let check = |answers: &[&Scan], recheck_at: Option<u64>| {
+            let mut vt = FakeVt {
+                answers: answers.iter().map(|s| Lookup::Done((*s).clone())).collect(),
+                ..FakeVt::default()
+            };
+            let (_, verdict) = scan_files(&[file(Some(SHA))], &mut vt, recheck_at).remove(0);
+            (verdict, vt.new_scans)
+        };
+        let (old, new) = (hours_ago(48, true), hours_ago(0, false));
+
+        assert_eq!(check(&[&old, &old, &new], Some(NOW)), (Verdict::Done(new.clone()), 1));
+        assert_eq!(check(&[&old, &old], Some(NOW)), (Verdict::Pending, 1));
+        assert_eq!(check(&[&old], None), (Verdict::Done(old.clone()), 0));
+
+        let recent = hours_ago(2, true);
+        assert_eq!(check(&[&recent], Some(NOW)), (Verdict::Done(recent.clone()), 0));
+        let clean = hours_ago(48, false);
+        assert_eq!(check(&[&clean], Some(NOW)), (Verdict::Done(clean.clone()), 0));
     }
 
     fn named(engines: &[&str]) -> Detections {
@@ -1102,6 +1230,7 @@ pub(super) mod tests {
             } else {
                 Detections::new()
             },
+            scanned_at: None,
         }
     }
 
@@ -1130,7 +1259,7 @@ pub(super) mod tests {
             answers: vec![Lookup::Unknown, Lookup::Pending, Lookup::Done(scan(true))],
             ..FakeVt::default()
         };
-        let scanned = scan_files(&[file(Some(SHA))], &mut vt);
+        let scanned = scan_files(&[file(Some(SHA))], &mut vt, None);
         assert_eq!(scanned, [(Some(SHA.to_string()), Verdict::Done(scan(true)))]);
         assert_eq!((vt.lookups, vt.downloads, vt.uploads), (3, 1, 1));
     }
@@ -1151,7 +1280,7 @@ pub(super) mod tests {
                 ..FakeVt::default()
             };
             let files = [file(Some(SHA))];
-            let s = virustotal_check(&files, Some(scan_files(&files, &mut vt)), 0);
+            let s = virustotal_check(&files, Some(scan_files(&files, &mut vt, None)), 0);
             (s.check, s.table)
         };
         let (alone, _) = run(flagged(true, &["Microsoft Defender"]));
@@ -1197,6 +1326,7 @@ pub(super) mod tests {
                     flagged: by.len() as u32,
                     defender,
                     flagged_by: named(by),
+                    scanned_at: None,
                     ..scan(false)
                 },
             )],
@@ -1307,7 +1437,7 @@ pub(super) mod tests {
             budget: Some(1),
             ..FakeVt::default()
         };
-        let c = virustotal_check(&files, Some(scan_files(&files, &mut vt)), NOW).check;
+        let c = virustotal_check(&files, Some(scan_files(&files, &mut vt, None)), NOW).check;
         assert_eq!(c.outcome, Outcome::Wait);
         assert!(
             c.detail.starts_with("Not scanned yet: 1 of its 2 files."),
@@ -1395,7 +1525,7 @@ pub(super) mod tests {
             answers: vec![Lookup::Unknown],
             ..FakeVt::default()
         };
-        let (sha, v) = scan_files(&[file(None)], &mut vt).remove(0);
+        let (sha, v) = scan_files(&[file(None)], &mut vt, None).remove(0);
         assert_eq!(v, Verdict::Pending);
         assert_eq!(sha.unwrap().len(), 64);
         assert_eq!((vt.lookups, vt.downloads, vt.uploads), (1 + POLLS, 1, 1));
@@ -1432,6 +1562,10 @@ pub(super) mod tests {
             self.uploaded.push(name.into());
             Ok(())
         }
+        fn scan_again(&mut self, sha256: &str) -> Result<(), String> {
+            self.requests.push(format!("scan {sha256} again"));
+            Ok(())
+        }
         fn wait(&mut self) {
             self.waits += 1;
         }
@@ -1455,7 +1589,7 @@ pub(super) mod tests {
             ready_after: 1,
             ..Analyses::default()
         };
-        let scanned = scan_files(&files, &mut vt);
+        let scanned = scan_files(&files, &mut vt, None);
         assert!(scanned.iter().all(|(_, v)| matches!(v, Verdict::Done(_))));
         assert_eq!(
             vt.requests,
@@ -1474,7 +1608,7 @@ pub(super) mod tests {
             budget: Some(5),
             ..Analyses::default()
         };
-        let verdicts: Vec<Verdict> = scan_files(&files, &mut vt).into_iter().map(|(_, v)| v).collect();
+        let verdicts: Vec<Verdict> = scan_files(&files, &mut vt, None).into_iter().map(|(_, v)| v).collect();
         assert!(matches!(verdicts[..], [Verdict::Done(_), Verdict::Pending]));
         assert_eq!(vt.requests.len(), 5);
     }
@@ -1507,7 +1641,7 @@ pub(super) mod tests {
             ]
         };
         let mut vt = Analyses::default();
-        let done = scan_all(apps(), Some(&mut vt), &[], NOW, None);
+        let done = scan_all(apps(), Some(&mut vt), &[], NOW, PullRequest::default());
         let outcomes: Vec<(&str, Outcome)> = done.iter().map(|a| (a.id.as_str(), a.checks[0].outcome)).collect();
         assert_eq!(
             outcomes,
@@ -1522,7 +1656,7 @@ pub(super) mod tests {
         assert!(done[3].checks[0].detail.contains("flags `flagged`"));
         assert!(!vt.uploaded.contains(&"c".to_string()));
 
-        let without_key = scan_all(apps(), None, &[], NOW, None);
+        let without_key = scan_all(apps(), None, &[], NOW, PullRequest::default());
         assert_eq!(without_key[0].checks[0].outcome, Outcome::Human);
         assert!(without_key[0].checks[0].detail.contains("VIRUSTOTAL_API_KEY"));
     }
@@ -1533,6 +1667,70 @@ pub(super) mod tests {
             "tool",
         )
         .unwrap()
+    }
+
+    fn renamed(entry: &str, in_release: &[&str]) -> (App, github::Release) {
+        let mut app = test_support::app("v1.3.1", Some(1), Some(2), &[]);
+        let text = format!(
+            "name = \"tool\"\nrepository = \"https://github.com/a/tool\"\nalternatives_to = [\"grep\"]\ncategory = \"terminal\"\n{entry}"
+        );
+        app.manifest = Manifest::parse(&text, "tool").unwrap();
+        let mut release = test_support::release("v1.3.1", test_support::NEW);
+        let one = release.assets.remove(0);
+        release.assets = in_release
+            .iter()
+            .map(|name| github::ReleaseAsset {
+                name: name.to_string(),
+                ..one.clone()
+            })
+            .collect();
+        app.meta.assets = release.assets();
+        (app, release)
+    }
+
+    const OLD_NAME: &str = "[install.windows]\ntype = \"exe\"\nasset_pattern = \"Old_*_x64-setup.exe\"\n";
+
+    #[test]
+    fn an_app_whose_entry_fits_no_file_has_its_release_scanned_and_does_not_pass() {
+        let (app, release) = renamed(OLD_NAME, &["New_1.3.1_x64-setup.exe", "SHA256SUMS.txt"]);
+        let found = to_check(&app, Some(&release));
+        let names: Vec<&str> = found.files.iter().map(|f| f.name.as_str()).collect();
+        assert!(!found.fits);
+        assert_eq!(names, ["New_1.3.1_x64-setup.exe"]);
+
+        let moved = ["the repository is now https://github.com/a/new; update `repository` in the manifest".to_string()];
+        let text = nothing_fits(&app, &found.files, &moved);
+        for part in [
+            "Release `v1.3.1`",
+            "`New_1.3.1_x64-setup.exe`",
+            "`Old_*_x64-setup.exe`",
+            "github.com/a/new",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
+
+        let (app, release) = renamed(OLD_NAME, &["SHA256SUMS.txt"]);
+        let found = to_check(&app, Some(&release));
+        assert!(!found.fits && found.files.is_empty());
+        assert!(nothing_fits(&app, &[], &[]).contains("no file Rustyard can install"));
+    }
+
+    #[test]
+    fn a_fitting_file_or_a_package_is_enough_to_install() {
+        let (app, release) = renamed(OLD_NAME, &["Old_1.3.1_x64-setup.exe", "extra.exe"]);
+        let found = to_check(&app, Some(&release));
+        assert!(found.fits);
+        assert_eq!(found.files.len(), 1);
+
+        for entry in [
+            "[packages]\ncargo = \"tool\"\n",
+            "[install.windows]\ntype = \"winget\"\npackage = \"A.Tool\"\n",
+            "kind = \"library\"\n",
+        ] {
+            let (app, release) = renamed(entry, &["notes.txt"]);
+            let found = to_check(&app, Some(&release));
+            assert!(found.fits && found.files.is_empty(), "{entry}");
+        }
     }
 
     #[test]
